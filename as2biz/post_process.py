@@ -491,6 +491,46 @@ def stage_merge(args):
     dest = out / f"as2biz.{args.date}.json"
     dump_json(dest, result)
     print(f"final ASes: {len(final)}  ->  {dest}")
+    if args.structured_output:
+        website_meta = load_json(args.website_metadata) if args.website_metadata else {}
+        fallback_tiers = load_json(args.fallback_tiers) if args.fallback_tiers else {}
+        structured = {}
+        for asn, categories in final.items():
+            web = website_meta.get(asn, {}).get("business_tiers")
+            fallback = fallback_tiers.get(asn)
+            direct_labels = {label for label, source in categories.items()
+                             if source == "Direct - Website"}
+            if direct_labels and web:
+                tiers = web
+                eligible = direct_labels
+            elif categories and all(source == "Direct - Fallback Web Search AI"
+                                    for source in categories.values()) and fallback:
+                tiers = fallback
+                eligible = set(categories)
+            else:
+                tiers = None
+                eligible = set()
+            primary = []
+            other = []
+            note = None
+            if tiers is not None:
+                primary, other = tiers["primary_business"], tiers["other_business"]
+                if set(primary + other) != eligible or len(primary) > 2 or (
+                    len(primary + other) != len(set(primary + other))
+                ):
+                    raise ValueError(f"Business tier labels disagree with source for ASN {asn}")
+                note = tiers["note"]
+            structured[asn] = {
+                "primary_business": primary,
+                "other_business": other,
+                "note": note,
+                "unranked_business": sorted(set(categories) - set(primary) - set(other)),
+                "category_sources": categories,
+            }
+        dump_json(out / f"as2biz-business-tiers.{args.date}.json", {
+            "metadata": {**metadata, "schema_version": "business-tiers-v1"},
+            "data": structured,
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +575,9 @@ def main():
     p3.add_argument("--wiki-classification-llm", default="gpt-5.2",
                     help="model for the Wikipedia fallback classification; "
                          "pass empty to omit the metadata key")
+    p3.add_argument("--structured-output", action="store_true", help="Also write per-ASN business tiers")
+    p3.add_argument("--website-metadata", type=Path, help="Website Batch as2biz_main_meta.json")
+    p3.add_argument("--fallback-tiers", type=Path, help="Fallback asn_business_tiers.json")
     p3.set_defaults(func=stage_merge)
 
     args = ap.parse_args()

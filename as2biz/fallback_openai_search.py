@@ -43,17 +43,26 @@ from typing import Any, Dict, List
 import random
 
 import requests
+import business_tiers
 
 from prompt import descr as DESCR, fallback_web_search_prompt, taxonomy_list
 
 # TAXONOMY is the list of valid category names (no "Cannot determine" sentinel).
-TAXONOMY = list(taxonomy_list)
+TAXONOMY = [name for name in taxonomy_list if name != "Cannot determine categories"]
 
 # Full instruction block: shared disambiguation text + the fallback task prompt.
-FULL_PROMPT_TEMPLATE = DESCR + "\n\n" + fallback_web_search_prompt
+FULL_PROMPT_TEMPLATE = (
+    DESCR + "\n\n" + fallback_web_search_prompt.split(
+        "If the organization name appears to be a person's name", 1
+    )[0]
+    + "\nUse Other - Individually Owned when supported by evidence. "
+      "The status field is cannot_determine.\n"
+    + business_tiers.INSTRUCTIONS
+    + "\nOrganization to classify — Company Name (country code): {0}"
+)
 
 
-def parse_structured_result(resp_json: Dict[str, Any]) -> Dict[str, Any]:
+def parse_structured_result(resp_json: Dict[str, Any], *, require_tiers=False) -> Dict[str, Any]:
     text = extract_output_text(resp_json)
     if not text:
         return {
@@ -79,6 +88,16 @@ def parse_structured_result(resp_json: Dict[str, Any]) -> Dict[str, Any]:
             "parse_error": "json_not_object",
             "raw_text": text,
         }
+
+    if require_tiers or "primary_business" in obj:
+        try:
+            tiers = business_tiers.parse(obj, TAXONOMY, "cannot_determine")
+        except ValueError as exc:
+            return {"categories": [], "cannot_determine": False, "parse_error": str(exc)}
+        categories = tiers["primary_business"] + tiers["other_business"]
+        return {"categories": categories or ["Cannot determine categories"],
+                "cannot_determine": tiers["cannot_determine"], "parse_error": None,
+                "business_tiers": tiers}
 
     categories = obj.get("categories", [])
     cannot_determine = obj.get("cannot_determine", False)
@@ -147,6 +166,7 @@ def write_parsed_outputs(
     raw_by_org: Dict[str, Any] = {}
     parsed_by_org: Dict[str, List[str]] = {}
     parsed_by_asn: Dict[str, Dict[str, Any]] = {}
+    tiers_by_asn = {}
 
     for org in orgs:
         key = sha1_text(org)
@@ -163,6 +183,8 @@ def write_parsed_outputs(
         parsed_by_org[org] = rec.get("parsed_categories", [])
 
         for asn in orgname2asn.get(org, []):
+            if rec.get("done") and rec.get("business_tiers") is not None:
+                tiers_by_asn[str(asn)] = rec["business_tiers"]
             parsed_by_asn[str(asn)] = {
                 "org_with_cc": org,
                 "categories": rec.get("parsed_categories", []),
@@ -172,6 +194,7 @@ def write_parsed_outputs(
     dump_json_atomic(raw_by_org, raw_out_path)
     dump_json_atomic(parsed_by_org, parsed_org_out_path)
     dump_json_atomic(parsed_by_asn, parsed_asn_out_path)
+    dump_json_atomic(tiers_by_asn, parsed_asn_out_path.with_name("asn_business_tiers.json"))
 
 
 def load_json(path: Path) -> Any:
@@ -266,25 +289,9 @@ def call_responses_api(
             "verbosity": "low",
             "format": {
                 "type": "json_schema",
-                "name": "org_classification",
+                "name": "as2biz_fallback_business_tiers_v1",
                 "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "categories": {
-                            "type": "array",
-                            "items": {
-                                "type": "string",
-                                "enum": TAXONOMY
-                            }
-                        },
-                        "cannot_determine": {
-                            "type": "boolean"
-                        }
-                    },
-                    "required": ["categories", "cannot_determine"],
-                    "additionalProperties": False
-                }
+                "schema": business_tiers.schema(TAXONOMY, "cannot_determine"),
             }
         }
     }
@@ -361,7 +368,7 @@ def worker(
         use_flex=use_flex,
         timeout=timeout,
     )
-    parsed = parse_structured_result(res["response_json"] or {})
+    parsed = parse_structured_result(res["response_json"] or {}, require_tiers=True)
     resp_json = res["response_json"] or {}
     output_types = [item.get("type") for item in resp_json.get("output", [])]
 
@@ -381,6 +388,7 @@ def worker(
         "elapsed": res["elapsed"],
         "output_text": res["output_text"],
         "parsed_categories": parsed["categories"],
+        "business_tiers": parsed.get("business_tiers"),
         "cannot_determine": parsed["cannot_determine"],
         "parse_error": parsed["parse_error"],
         "parsed_raw_text": parsed.get("raw_text"),
@@ -425,13 +433,22 @@ def main() -> None:
         action="store_true",
         help="Only read existing cache and regenerate raw/parsed output files; do not make any API calls.",
     )
+    parser.add_argument("--legacy-cache", action="store_true",
+                        help="Materialize the historical flat cache with --parse_cache.")
     args = parser.parse_args()
+    if args.legacy_cache and not args.parse_cache:
+        parser.error("--legacy-cache requires --parse_cache")
 
     base = Path(args.result_root) / args.date / "fallback_web_search"
     orgs_path = base / "fallback_extra_query_orgs.json"
     orgname2asn_path = base / "orgname2asn.json"
 
-    cache_path = base / "_cache_classify.json"
+    cache_signature = sha1_text(json.dumps([
+        business_tiers.CONTRACT, FULL_PROMPT_TEMPLATE, args.model,
+        business_tiers.schema(TAXONOMY, "cannot_determine"),
+    ], sort_keys=True))[:16]
+    cache_path = base / (f"_cache_classify.{cache_signature}.json"
+                         if not args.legacy_cache else "_cache_classify.json")
     raw_out_path = base / "org_classification_raw.json"
     parsed_org_out_path = base / "org_classification_parsed.json"
     parsed_asn_out_path = base / "asn_classification_parsed.json"
