@@ -121,6 +121,29 @@ Choose the appropriate types from the following list and return only the full ca
 Do not include any additional words.
 """
 
+# Preserve the free-text Wikipedia prompt used through the 2026-09 snapshot.
+# From 2027-03 the Wikipedia request returns the same primary/other business
+# tiers as the website and fallback classifiers (see business_tiers.py).
+classification_wiki_instructions_before_202703 = classification_wiki_instructions
+template_singlemodal_wiki_before_202703 = template_singlemodal_wiki
+
+classification_wiki_instructions = """
+You are tasked with analyzing the content of a Wikipedia page for a specific organization to classify the organization into one or more business categories.
+Carefully review the company information presented on the page. Only assign a category if the service is clearly and directly mentioned in the text.
+Do not infer or assume services based on vague, suggestive, or related language.
+Clearly distinguish between kinds of business: for example, companies that sell goods made by others (retail/distribution),
+those that manufacture such goods, and those that use them to provide services (e.g., construction or utilities). Be especially
+cautious when assigning subdivided categories under "Computer and Information Technology".
+If there is any ambiguity, or the service is mentioned only indirectly, do not assign the category.
+When in doubt, recheck category definitions and default to "Other" if there's not enough explicit evidence.
+Use category names exactly as written in the taxonomy. The status field is cannot_determine.
+"""
+
+template_singlemodal_wiki = """
+Based on the text from the Wikipedia page of a company, determine its business types.
+Choose the appropriate types only from the following list.
+"""
+
 taxonomy = """
 "Computer and Information Technology - Internet Service Provider (ISP)",
 "Computer and Information Technology - Phone Provider",

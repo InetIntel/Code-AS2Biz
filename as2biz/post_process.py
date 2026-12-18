@@ -22,6 +22,7 @@ The pipeline has two external steps, so this runs as three sub-commands:
   2. post_process.py wiki ...
         parse the Wikipedia batch results, then build the fallback web-search input
         -> <out>/wiki_based_as2biz.json
+        -> <out>/wiki_business_tiers.json  (primary/other split, read by merge)
         -> <out>/fallback_web_search/fallback_extra_query_orgs.json
         -> <out>/fallback_web_search/orgname2asn.json
 
@@ -50,6 +51,7 @@ import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 
+import business_tiers
 from prompt import taxonomy_list as _TAXONOMY_WITH_SENTINEL
 
 TAXONOMY = [c for c in _TAXONOMY_WITH_SENTINEL if c != "Cannot determine categories"]
@@ -384,22 +386,52 @@ def stage_sibling(args):
 # Stage 2: parse Wikipedia results, build fallback web-search input
 # ---------------------------------------------------------------------------
 
+def parse_wiki_classification(response_text):
+    """Return ``(labels, tiers)`` for one Wikipedia answer.
+
+    Tiered JSON answers (2027-03 onward) yield their primary/other split;
+    a malformed tiered answer raises ``ValueError``. Free-text answers from
+    earlier snapshots are still accepted and yield ``tiers=None``.
+    """
+    try:
+        payload = json.loads(response_text or "")
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and "primary_business" in payload:
+        parsed = business_tiers.parse(payload, TAXONOMY, "cannot_determine")
+        tiers = {key: parsed[key] for key in ("primary_business", "other_business", "note")}
+        return tiers["primary_business"] + tiers["other_business"], tiers
+    return list(dict.fromkeys(extract_valid_categories(response_text or ""))), None
+
+
 def stage_wiki(args):
     out = Path(args.out_dir)
     sib_as2biz = load_json(out / "sib_augmented_web_based_as2biz.json")
     fallback_as_list = load_json(out / "fallback_as_list.json")
 
     wiki_as2biz = {}
+    wiki_tiers = {}
     if args.wiki_results and Path(args.wiki_results).exists():
         wiki_results = load_json(args.wiki_results)
+        invalid = 0
         for asn, rec in wiki_results.items():
-            labels = set(extract_valid_categories(rec.get("classification", "")))
+            try:
+                labels, tiers = parse_wiki_classification(rec.get("classification", ""))
+            except ValueError:
+                # Leave the ASN for the fallback web search instead of
+                # guessing categories from a malformed tiered answer.
+                invalid += 1
+                continue
             if labels and asn not in sib_as2biz:
                 wiki_as2biz[asn] = {t: "Direct - Wikipedia" for t in labels}
-        print(f"wiki-classified ASes: {len(wiki_as2biz)}")
+                if tiers is not None:
+                    wiki_tiers[asn] = tiers
+        print(f"wiki-classified ASes: {len(wiki_as2biz)} "
+              f"(with business tiers: {len(wiki_tiers)}, invalid tiered answers: {invalid})")
     else:
         print("no --wiki-results: skipping Wikipedia stage")
     dump_json(out / "wiki_based_as2biz.json", wiki_as2biz)
+    dump_json(out / "wiki_business_tiers.json", wiki_tiers)
 
     as2orgname = load_json(args.as2orgname)
     asn2cc = load_json(args.asn2cc)
@@ -494,6 +526,8 @@ def stage_merge(args):
     if args.structured_output:
         website_meta = load_json(args.website_metadata) if args.website_metadata else {}
         fallback_tiers = load_json(args.fallback_tiers) if args.fallback_tiers else {}
+        wiki_tiers_path = out / "wiki_business_tiers.json"
+        wiki_tiers = load_json(wiki_tiers_path) if wiki_tiers_path.exists() else {}
         structured = {}
         for asn, categories in final.items():
             web = website_meta.get(asn, {}).get("business_tiers")
@@ -506,6 +540,10 @@ def stage_merge(args):
             elif categories and all(source == "Direct - Fallback Web Search AI"
                                     for source in categories.values()) and fallback:
                 tiers = fallback
+                eligible = set(categories)
+            elif categories and all(source == "Direct - Wikipedia"
+                                    for source in categories.values()) and asn in wiki_tiers:
+                tiers = wiki_tiers[asn]
                 eligible = set(categories)
             else:
                 tiers = None

@@ -63,3 +63,63 @@ class BusinessTierTest(unittest.TestCase):
                 parsed_asn_out_path=out / "asn.json")
             self.assertEqual(post_process.load_json(out / "asn_business_tiers.json")["64500"],
                              response)
+
+
+class WikipediaBusinessTierTest(unittest.TestCase):
+    def test_wiki_requests_use_the_business_tier_schema(self):
+        import prepare_openai_batch_wiki as wiki
+
+        with tempfile.TemporaryDirectory() as tmp:
+            info = Path(tmp) / "wiki_info.json"
+            info.write_text(json.dumps({"Example": {"full_text": "Example runs a network."}}))
+            [current] = wiki.build_wiki_tasks(info, "gpt-5.2", 30000, 1024, 0.0)
+            [legacy] = wiki.build_wiki_tasks(info, "gpt-5.2", 30000, 512, 0.0,
+                                             prompt_contract=wiki.LEGACY_PROMPT_CONTRACT)
+        body = json.loads(current["line"])["body"]
+        schema = body["response_format"]["json_schema"]
+        self.assertTrue(schema["strict"])
+        self.assertEqual(schema["schema"], fallback.business_tiers.schema(
+            fallback.TAXONOMY, "cannot_determine"))
+        self.assertIn(fallback.business_tiers.INSTRUCTIONS, body["messages"][0]["content"])
+        old = json.loads(legacy["line"])["body"]
+        self.assertNotIn("response_format", old)
+        self.assertNotIn(fallback.business_tiers.INSTRUCTIONS, old["messages"][0]["content"])
+        self.assertIn("return only the full category names", old["messages"][1]["content"])
+
+    def test_wiki_tiers_reach_the_merged_output(self):
+        ranked, other, legacy = fallback.TAXONOMY[:3]
+        answer = {"primary_business": [ranked], "other_business": [other],
+                  "note": None, "cannot_determine": False}
+        bad = {"primary_business": ["Not a category"], "other_business": [],
+               "note": None, "cannot_determine": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            post_process.dump_json(out / "sib_augmented_web_based_as2biz.json", {})
+            post_process.dump_json(out / "fallback_as_list.json", ["64510", "64511", "64512"])
+            results = out / "wiki_results_by_asn.json"
+            post_process.dump_json(results, {
+                "64510": {"classification": json.dumps(answer)},
+                "64511": {"classification": legacy},
+                "64512": {"classification": json.dumps(bad)},
+            })
+            post_process.dump_json(out / "orgs.json", {})
+            post_process.dump_json(out / "cc.json", {})
+            post_process.stage_wiki(SimpleNamespace(
+                out_dir=out, wiki_results=results, as2orgname=out / "orgs.json",
+                asn2cc=out / "cc.json"))
+            wiki = post_process.load_json(out / "wiki_based_as2biz.json")
+            self.assertEqual(set(wiki), {"64510", "64511"})
+            post_process.stage_merge(SimpleNamespace(
+                out_dir=out, date="2027-03", web_classification_llm="web",
+                web_search_llm="fallback", wiki_classification_llm="wiki",
+                structured_output=True, website_metadata=None, fallback_tiers=None))
+            result = post_process.load_json(out / "as2biz-business-tiers.2027-03.json")["data"]
+        self.assertEqual(result["64510"]["primary_business"], [ranked])
+        self.assertEqual(result["64510"]["other_business"], [other])
+        self.assertEqual(result["64510"]["unranked_business"], [])
+        self.assertEqual(result["64511"]["primary_business"], [])
+        self.assertEqual(result["64511"]["unranked_business"], [legacy])
+
+
+if __name__ == "__main__":
+    unittest.main()

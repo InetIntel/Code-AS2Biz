@@ -56,20 +56,40 @@ DEFAULT_TOKENS_PER_BATCH_CAP = 180_000_000
 try:
     from prompt import (
         template_singlemodal_wiki,
+        template_singlemodal_wiki_before_202703,
         taxonomy,
+        taxonomy_list,
         descr,
         classification_wiki_instructions,
+        classification_wiki_instructions_before_202703,
     )
     HAVE_PROMPT_TEMPLATE = True
 except ImportError:
     print("⚠️  Warning: 'prompt' module not found. Using minimal fallback.")
     HAVE_PROMPT_TEMPLATE = False
-    template_singlemodal_wiki = ""
+    template_singlemodal_wiki = template_singlemodal_wiki_before_202703 = ""
     taxonomy = ""
+    taxonomy_list = []
     descr = ""
-    classification_wiki_instructions = (
+    classification_wiki_instructions = classification_wiki_instructions_before_202703 = (
         "You are tasked with classifying organizations based on their Wikipedia articles."
     )
+
+import business_tiers
+
+#: Free-text Wikipedia prompt used through the 2026-09 snapshot.
+LEGACY_PROMPT_CONTRACT = "wiki-free-text"
+#: From 2027-03 Wikipedia returns primary/other business tiers.
+PROMPT_CONTRACT = business_tiers.CONTRACT
+TAXONOMY = [name for name in taxonomy_list if name != "Cannot determine categories"]
+
+
+def response_format_schema():
+    return {"type": "json_schema", "json_schema": {
+        "name": "as2biz_wiki_business_tiers_v1",
+        "strict": True,
+        "schema": business_tiers.schema(TAXONOMY, "cannot_determine"),
+    }}
 
 
 def count_tokens(text: str, model: str = "gpt-5.2") -> int:
@@ -394,13 +414,31 @@ def build_wiki_tasks(
     max_tokens: int,
     max_completion_tokens: int,
     temperature: float,
+    prompt_contract: str = PROMPT_CONTRACT,
 ):
+    if prompt_contract == PROMPT_CONTRACT:
+        if not HAVE_PROMPT_TEMPLATE:
+            raise RuntimeError("Business tiers need the prompt module and its taxonomy")
+        template = template_singlemodal_wiki
+        instructions = classification_wiki_instructions + business_tiers.INSTRUCTIONS
+        response_format = response_format_schema()
+    elif prompt_contract == LEGACY_PROMPT_CONTRACT:
+        template = template_singlemodal_wiki_before_202703
+        instructions = classification_wiki_instructions_before_202703
+        response_format = None
+    else:
+        raise ValueError(f"Unknown Wikipedia prompt contract: {prompt_contract}")
+    # The developer message and schema are sent with every request, so count
+    # them in the Batch token estimate.
+    overhead = count_tokens(instructions, model) + (
+        count_tokens(json.dumps(response_format), model) if response_format else 0)
+
     total_query_brand = load_json_safe(wiki_json_path)
     task_lines = []
 
     if HAVE_PROMPT_TEMPLATE:
         base_template_len = count_tokens(
-            f"{template_singlemodal_wiki}\n\n{taxonomy}\n\n{descr}", model
+            f"{template}\n\n{taxonomy}\n\n{descr}", model
         )
     else:
         base_template_len = 50
@@ -420,7 +458,7 @@ def build_wiki_tasks(
 
         if HAVE_PROMPT_TEMPLATE:
             base_prompt = (
-                f"{template_singlemodal_wiki}\n\n"
+                f"{template}\n\n"
                 f"{taxonomy}\n\n"
                 f"{descr}\n\n"
                 f"Organization brand: {brand}\n\n"
@@ -433,7 +471,7 @@ def build_wiki_tasks(
             )
 
         full_content = base_prompt + full_text
-        est_tokens = count_tokens(full_content, model=model) + max_completion_tokens
+        est_tokens = count_tokens(full_content, model=model) + overhead + max_completion_tokens
 
         custom_id = f"wiki:{brand}"
         task = {
@@ -445,11 +483,13 @@ def build_wiki_tasks(
                 "temperature": temperature,
                 "max_completion_tokens": max_completion_tokens,
                 "messages": [
-                    {"role": "developer", "content": classification_wiki_instructions},
+                    {"role": "developer", "content": instructions},
                     {"role": "user", "content": full_content},
                 ],
             },
         }
+        if response_format:
+            task["body"]["response_format"] = response_format
 
         task_lines.append({"line": json.dumps(task, ensure_ascii=False), "tokens": est_tokens})
 
@@ -515,7 +555,11 @@ def main():
 
     parser.add_argument("--model", default="gpt-5.2")
     parser.add_argument("--max-tokens", type=int, default=30000)
-    parser.add_argument("--max-completion-tokens", type=int, default=512)
+    # Tiered JSON names every category in full, so it needs more room than
+    # the free-text answer did.
+    parser.add_argument("--max-completion-tokens", type=int, default=1024)
+    parser.add_argument("--prompt-contract", default=PROMPT_CONTRACT,
+                        choices=(PROMPT_CONTRACT, LEGACY_PROMPT_CONTRACT))
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--tokens-per-batch-cap", type=int, default=DEFAULT_TOKENS_PER_BATCH_CAP)
     parser.add_argument(
@@ -566,6 +610,7 @@ def main():
         max_tokens=args.max_tokens,
         max_completion_tokens=args.max_completion_tokens,
         temperature=args.temperature,
+        prompt_contract=args.prompt_contract,
     )
 
     if not tasks:
